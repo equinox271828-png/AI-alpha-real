@@ -562,11 +562,9 @@ def build_state():
 # ====== 隐藏 Streamlit 自带界面，让自定义前端铺满屏幕 ======
 CSS = """
 <style>
-html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], section.main {
-  background:#FAF9F5 !important; overflow:hidden !important; height:100dvh !important;
-}
+html, body, .stApp, [data-testid="stAppViewContainer"] { background:#FAF9F5 !important; overflow:hidden !important; }
 @media (prefers-color-scheme: dark) {
-  html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], section.main { background:#262624 !important; }
+  html, body, .stApp, [data-testid="stAppViewContainer"] { background:#262624 !important; }
 }
 header, footer, #MainMenu, [data-testid="stHeader"], [data-testid="stToolbar"],
 [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
@@ -574,9 +572,9 @@ header, footer, #MainMenu, [data-testid="stHeader"], [data-testid="stToolbar"],
 [data-testid="stStatusWidget"] { display:none !important; }
 .block-container { padding:0 !important; max-width:100% !important; }
 [data-stale="true"], [data-testid="stElementContainer"] { opacity:1 !important; transition:none !important; }
-.stApp iframe, iframe[title*="equinox_ui"], iframe[data-testid="stCustomComponentV1"] {
+iframe[title*="equinox_ui"], iframe[data-testid="stCustomComponentV1"] {
   position:fixed !important; inset:0 !important; width:100vw !important;
-  height:100dvh !important; border:0 !important; z-index:1000 !important;
+  height:100vh !important; height:100dvh !important; border:0 !important; z-index:1000 !important;
 }
 </style>
 """
