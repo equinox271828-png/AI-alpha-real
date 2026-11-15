@@ -9,6 +9,7 @@
 :root[data-theme="dark"]{--bg:#262624;--side:#1E1E1C;--text:#ECEAE3;--muted:#A3A198;--line:#3B3A36;--accent:#D97757;--user:#34332F;--card:#30302D;--hover:rgba(255,255,255,.07);--shadow:0 2px 14px rgba(0,0,0,.4);color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif}
+#app{height:100%}
 button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
 input,textarea{font:inherit;color:inherit}
 [hidden]{display:none!important}
@@ -24,8 +25,8 @@ input,textarea{font:inherit;color:inherit}
 .lerr{min-height:20px;color:#C0392B;font-size:13px;margin-bottom:6px}
 .primary{width:100%;padding:12px;border-radius:12px;background:var(--accent);color:#fff;font-weight:500}
 
-/* 整体布局：高度取「iframe 高度」和「浏览器可视高度」的较小值，保证输入框永远在屏幕内 */
-.app{display:flex;height:min(100%,var(--h,100%));position:relative;overflow:hidden}
+/* 整体布局：固定铺满屏幕，高度由 --h 控制（手机键盘弹出时自动缩短） */
+.app{position:fixed;top:0;left:0;right:0;height:var(--h,100%);display:flex;overflow:hidden}
 .side{width:268px;flex:none;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 10px;min-height:0}
 .app.collapsed .side{display:none}
 .brand{font-size:20px;font-weight:500;padding:4px 8px 14px;display:flex;gap:8px;align-items:center}
@@ -49,13 +50,13 @@ input,textarea{font:inherit;color:inherit}
 .ghost{flex:1 1 40%;padding:8px;border-radius:8px;border:1px solid var(--line);font-size:13px}
 .ghost:hover{background:var(--hover)}
 
-/* 主区 */
+/* 主区：顶栏固定、消息区独立滚动、输入区固定在底部 */
 .main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;position:relative;overflow:hidden}
 .top{flex:none;display:flex;align-items:center;gap:8px;padding:10px 14px}
 .icon{width:36px;height:36px;border-radius:8px;font-size:18px}
 .icon:hover{background:var(--hover)}
 .ttl{font-weight:500}
-.scroll{flex:1 1 0;min-height:0;overflow-y:auto;overflow-x:hidden;padding:0 16px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:0 16px;-webkit-overflow-scrolling:touch}
 .inner{max-width:760px;margin:0 auto;padding-bottom:24px}
 .empty{text-align:center;padding:14vh 0 0}
 .empty .big{font-size:30px;font-weight:500}
@@ -135,17 +136,23 @@ window.addEventListener("message", function(e){
   if(e.data && e.data.type === "streamlit:render") onRender(e.data.args);
 });
 post("streamlit:componentReady", {apiVersion:1});
+post("streamlit:setFrameHeight", {height:600});
 
-/* ====== 高度适配：以浏览器真实可视高度为准，防止内容撑破屏幕导致滚不动 ====== */
+/* ====== 高度保险：只会缩短，不会拉长。键盘弹出或内置浏览器有工具栏时，保证输入框在屏幕内 ====== */
 function fit(){
-  let h = window.innerHeight || 600;
-  try{ if(window.parent && window.parent.innerHeight) h = window.parent.innerHeight; }catch(e){}
-  document.documentElement.style.setProperty("--h", h + "px");
-  post("streamlit:setFrameHeight", {height: h});
+  let h = window.innerHeight;
+  try{
+    const vv = window.parent.visualViewport;
+    if(vv && vv.height > 200 && vv.height < h) h = vv.height;
+  }catch(e){}
+  document.documentElement.style.setProperty("--h", Math.floor(h) + "px");
 }
 fit();
 window.addEventListener("resize", fit);
-try{ window.parent.addEventListener("resize", fit); }catch(e){}
+try{
+  window.parent.addEventListener("resize", fit);
+  if(window.parent.visualViewport) window.parent.visualViewport.addEventListener("resize", fit);
+}catch(e){}
 
 /* ====== 主题：自动 / 浅色 / 深色 ====== */
 let themePref = "auto";
@@ -163,22 +170,30 @@ function cycleTheme(){
 }
 applyTheme();
 
-/* ====== 公式渲染（KaTeX，主 CDN 失败自动换备用） ====== */
+/* ====== 公式渲染（KaTeX）：国内镜像优先，5 秒没加载上自动换下一个 ====== */
 let katexOK = false;
 const mathCache = new Map();
 function loadKatex(){
   const bases = [
-    "https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/",
-    "https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/"
+    "https://cdn.bootcdn.net/ajax/libs/KaTeX/0.16.9/",
+    "https://cdn.staticfile.net/KaTeX/0.16.9/",
+    "https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/",
+    "https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/"
   ];
   let i = 0;
   const tryNext = () => {
-    if(i >= bases.length) return;
+    if(katexOK || i >= bases.length) return;
     const b = bases[i++];
     const l = document.createElement("link"); l.rel = "stylesheet"; l.href = b + "katex.min.css";
     const s = document.createElement("script"); s.src = b + "katex.min.js";
-    s.onload = () => { katexOK = true; mathCache.clear(); histKey = ""; if(view === "chat") renderChat(); };
-    s.onerror = () => { s.remove(); l.remove(); tryNext(); };
+    let done = false;
+    const fail = () => { if(done) return; done = true; s.remove(); l.remove(); tryNext(); };
+    const t = setTimeout(fail, 5000);
+    s.onload = () => {
+      done = true; clearTimeout(t); katexOK = true; mathCache.clear(); histKey = "";
+      if(view === "chat") renderChat();
+    };
+    s.onerror = () => { clearTimeout(t); fail(); };
     document.head.appendChild(l); document.head.appendChild(s);
   };
   tryNext();
@@ -229,7 +244,7 @@ function md(src){
     if((m = ln.match(/^\u0001(\d+)\u0001$/))){ fp(); fl(); out.push("<pre><code>" + esc(codes[m[1]]) + "</code></pre>"); }
     else if((m = ln.match(/^(#{1,4})\s+(.+)/))){ fp(); fl(); const n = m[1].length + 1; out.push("<h"+n+">"+m[2]+"</h"+n+">"); }
     else if((m = ln.match(/^\s*[-*•]\s+(.+)/))){ fp(); if(list !== "ul"){ fl(); out.push("<ul>"); list = "ul"; } out.push("<li>"+m[1]+"</li>"); }
-    else if((m = ln.match(/^\s*\d+[.)]\s+(.+)/))){ fp(); if(list !== "ol"){ fl(); out.push("<ol>"); list = "ol"; } out.push("<li>"+m[1]+"</li>"); }
+    else if((m = ln.match(/^\s*(\d+)[.)]\s+(.+)/))){ fp(); if(list !== "ol"){ fl(); out.push('<ol start="' + m[1] + '">'); list = "ol"; } out.push("<li>"+m[2]+"</li>"); }
     else if(ln.trim() === ""){ fp(); fl(); }
     else { fl(); para.push(ln); }
   }
@@ -281,6 +296,7 @@ function buildChat(){
   const closeSide = () => { if(isMobile()) shell.classList.remove("open"); };
 
   applyTheme();
+  fit();
   $("#themebtn").onclick = cycleTheme;
   $("#burger").onclick = () => shell.classList.toggle(isMobile() ? "open" : "collapsed");
   $("#scrim").onclick = closeSide;
