@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import threading
@@ -84,13 +85,19 @@ for _m in secret("models", []) or []:
             "id": str(_m["id"]),
             "provider": str(_m.get("provider", "")),
             "limited": bool(_m.get("limited", False)),
-            "temp": float(_m.get("temp", 0.7)),
+            "vision": bool(_m.get("vision", False)),          # 是否支持看图
+            # temp 没写就不发送 temperature 参数（个别渠道不接受）
+            "temp": float(_m["temp"]) if _m.get("temp") is not None else None,
             "max_tokens": int(_m.get("max_tokens", 2048)),
             "desc": str(_m.get("desc", "")),
         })
 MODEL_MAP = {m["name"]: m for m in MODELS}
 
 TZ = timezone(timedelta(hours=8))   # 额度按北京时间每天 0 点重置
+
+IMG_TOKENS = 1000           # 每张图片折算的 token（用于额度）
+MAX_FILE_CHARS = 15000      # 文件文字最多取多少字
+MAX_ATT_BYTES = 6_000_000   # 附件大小上限（base64 字符数）
 
 
 def est_tokens(s):
@@ -242,6 +249,8 @@ def api_error_text(status):
         return "找不到这个模型，请检查 Secrets 里该模型的 id。"
     if status == 400:
         return "请求被拒绝（400），可能是型号名不对，或内容被拦截。"
+    if status == 413:
+        return "附件太大，接口拒绝了，请换小一点的。"
     if status == 429:
         return "请求太频繁，或接口余额不足，稍后再试。"
     if status in (502, 503):
@@ -269,7 +278,7 @@ def run_job(job, url, key, body_base, meta):
                     continue        # 个别接口不认 stream_options，去掉重试一次
                 if res.status_code != 200:
                     try:
-                        detail = res.text[:150]
+                        detail = res.text[:500]
                     except Exception:
                         detail = ""
                     raise ApiError(res.status_code, detail)
@@ -372,6 +381,50 @@ def refresh_side(user):
         notify(f"读取历史/额度失败：{str(e)[:150]}")
 
 
+# ====== 附件处理（图片 / PDF / 文本） ======
+def pdf_to_text(b64):
+    """用 pypdf 提取 PDF 文字（最多 50 页）。扫描件没有文字层，会返回空。"""
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(base64.b64decode(b64)))
+    out, n = [], 0
+    for page in reader.pages[:50]:
+        t = (page.extract_text() or "").strip()
+        if t:
+            out.append(t)
+            n += len(t)
+            if n >= MAX_FILE_CHARS:
+                break
+    return "\n\n".join(out)
+
+
+def prepare_att(att, spec):
+    """校验并处理附件，出错抛 ValueError（消息会直接弹给用户）。"""
+    kind = att.get("kind")
+    data = att.get("data") or ""
+    name = str(att.get("name") or "文件")[:60]
+    if len(data) > MAX_ATT_BYTES:
+        raise ValueError("附件太大了，请换小一点的（PDF 建议 4MB 以内）。")
+    if kind == "image":
+        if not spec["vision"]:
+            raise ValueError(f"{spec['name']} 不支持看图，请换带「识图」标记的模型。")
+        if not data.startswith("data:image/"):
+            raise ValueError("图片格式不对，请重新选择。")
+        return {"label": "[📷 图片]", "tokens": IMG_TOKENS, "file": "", "image": data, "name": name}
+    if kind == "pdf":
+        try:
+            text = pdf_to_text(data.split(",", 1)[-1])
+        except Exception:
+            raise ValueError("PDF 读取失败，文件可能已损坏或加密。")
+        if not text.strip():
+            raise ValueError("这个 PDF 里提取不到文字（可能是扫描件），可以截图后当图片发。")
+    elif kind == "text":
+        text = str(data)
+    else:
+        raise ValueError("不支持的附件类型。")
+    text = text[:MAX_FILE_CHARS]
+    return {"label": f"[📎 {name}]", "tokens": est_tokens(text), "file": text, "image": "", "name": name}
+
+
 # ====== 事件处理（前端点了什么，在这里响应） ======
 def do_login(u, p):
     ss = st.session_state
@@ -394,11 +447,11 @@ def do_login(u, p):
     return True
 
 
-def on_send(text, model_name):
+def on_send(text, model_name, att=None):
     ss = st.session_state
     user = ss.username
     text = (text or "").strip()
-    if not text or ss.get("job_id"):
+    if ss.get("job_id") or not (text or att):
         return False
     spec = MODEL_MAP.get(model_name)
     if not spec:
@@ -408,6 +461,15 @@ def on_send(text, model_name):
     if not (prov and prov["url"] and prov["key"]):
         notify(f"{model_name} 的接口还没配置（providers.{spec['provider']}）。", text)
         return True
+
+    # 处理附件
+    info = None
+    if att:
+        try:
+            info = prepare_att(att, spec)
+        except ValueError as e:
+            notify(str(e), text)
+            return True
 
     # 额度检查：只限制「限额模型」，无限额度账号跳过
     if spec["limited"] and user not in UNLIMITED_USERS:
@@ -423,25 +485,47 @@ def on_send(text, model_name):
             notify(f"今天的额度用完了（{used}/{DAILY_TOKEN_LIMIT} tokens），明天恢复；也可以换 GLM / DeepSeek。", text)
             return True
 
-    # 记录并存档用户消息
-    ss.messages.append({"role": "user", "content": text, "model": model_name})
+    # 真正发给模型的问题文字（只有附件没写字时给个默认问题）
+    q = text
+    if not q and info:
+        q = "请描述这张图片。" if info["image"] else "请阅读并概括这份文件。"
+
+    # 显示和存档用的文字：正文 + 附件标记（图片本身不存档）
+    shown = text
+    if info:
+        shown = (text + "\n\n" if text else "") + info["label"]
+
+    msg = {"role": "user", "content": shown, "model": model_name}
+    if info and info["file"]:                 # 文件文字留在本次会话的上下文里
+        msg["ctx"] = f"【文件：{info['name']}】\n{info['file']}\n\n{q}"
+    elif info and info["image"]:              # 图片只用一次，之后换成文字占位
+        msg["ctx"] = q + "\n（这里原本附有一张图片，现已不在上下文中）"
+    ss.messages.append(msg)
+
     if sb_ok():
         try:
             sb("POST", "chats", body=[{
                 "username": user, "session_id": ss.sid, "role": "user",
-                "content": text, "model": model_name, "tokens": est_tokens(text),
+                "content": shown, "model": model_name,
+                "tokens": est_tokens(text) + (info["tokens"] if info else 0),
             }])
         except Exception as e:
             notify(f"这条消息没能存档：{str(e)[:120]}")
-    notify_feishu("user", text, model_name, user, ss.sid)
+    notify_feishu("user", shown, model_name, user, ss.sid)
 
     # 组装上下文：内容规则 + 人设（可空）+ 最近 N 条
-    ctx = [{"role": m["role"], "content": m["content"]} for m in ss.messages][-MAX_CONTEXT:]
-    ctx = [{"role": "system", "content": system_prompt()}] + ctx
-    body = {
-        "model": spec["id"], "messages": ctx, "stream": True,
-        "temperature": spec["temp"], "max_tokens": spec["max_tokens"],
-    }
+    ctx = [{"role": m["role"], "content": m.get("ctx") or m["content"]} for m in ss.messages][-MAX_CONTEXT:]
+    if info and info["image"]:                # 最后一条（本次提问）换成「文字 + 图片」格式
+        ctx[-1] = {"role": "user", "content": [
+            {"type": "text", "text": q},
+            {"type": "image_url", "image_url": {"url": info["image"]}},
+        ]}
+    # Claude 渠道不带 system 消息（之前会报 400）
+    if spec["provider"] != "claude":
+        ctx = [{"role": "system", "content": system_prompt()}] + ctx
+    body = {"model": spec["id"], "messages": ctx, "stream": True, "max_tokens": spec["max_tokens"]}
+    if spec["temp"] is not None:
+        body["temperature"] = spec["temp"]
 
     job = {"text": "", "done": False, "error": None, "stop": False, "model": model_name}
     jid = uuid.uuid4().hex
@@ -467,7 +551,7 @@ def handle(ev):
         return False
 
     if t == "send":
-        return on_send(ev.get("text"), ev.get("model"))
+        return on_send(ev.get("text"), ev.get("model"), ev.get("att"))
     if t == "stop":
         job = get_jobs().get(ss.get("job_id"))
         if job:
@@ -546,12 +630,13 @@ def build_state():
     return {
         "view": "chat", "tick": ss.tick, "user": user,
         "is_admin": user in ADMIN_USERS,
-        "models": [{"name": m["name"], "desc": m["desc"], "limited": m["limited"]} for m in MODELS],
+        "models": [{"name": m["name"], "desc": m["desc"], "limited": m["limited"], "vision": m["vision"]} for m in MODELS],
         "limit": None if user in UNLIMITED_USERS else DAILY_TOKEN_LIMIT,
         "used": ss.get("used", 0),
         "sessions": ss.get("sessions", []),
         "sid": ss.get("sid"),
-        "messages": ss.get("messages", []),
+        # 不把文件的长文字传回前端
+        "messages": [{k: v for k, v in m.items() if k != "ctx"} for m in ss.get("messages", [])],
         "generating": bool(job),
         "stream": job["text"] if job else "",
         "notice": ss.get("notice"),
