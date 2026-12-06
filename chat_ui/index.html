@@ -90,9 +90,12 @@ input,textarea{font:inherit;color:inherit}
 .box:focus-within{border-color:var(--accent)}
 .box textarea{width:100%;border:0;outline:0;resize:none;background:transparent;font-size:16px;line-height:1.5;max-height:180px;display:block}
 .brow{display:flex;align-items:center;justify-content:space-between;margin-top:6px}
+.left{display:flex;align-items:center;gap:2px}
 .mwrap{position:relative}
 .mbtn{padding:6px 10px;border-radius:10px;font-size:13px;color:var(--muted)}
 .mbtn:hover{background:var(--hover)}
+.plus{width:32px;height:32px;border-radius:50%;font-size:22px;line-height:1;color:var(--muted)}
+.plus:hover{background:var(--hover)}
 .menu{position:absolute;bottom:calc(100% + 6px);left:0;min-width:230px;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:6px;z-index:20}
 .mi{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:9px 10px;border-radius:9px}
 .mi:hover,.mi.on{background:var(--hover)}
@@ -101,6 +104,13 @@ input,textarea{font:inherit;color:inherit}
 .send{width:34px;height:34px;border-radius:50%;background:var(--accent);color:#fff;font-size:18px;line-height:1}
 .send.off{opacity:.35;cursor:default}
 .foot{text-align:center;font-size:11px;color:var(--muted);padding:8px 0 0}
+
+/* 附件预览 */
+.chips{display:none;align-items:center;gap:8px;padding:0 0 8px}
+.chips.on{display:flex}
+.chips img{width:56px;height:56px;object-fit:cover;border-radius:10px;border:1px solid var(--line)}
+.chips .file{max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:var(--hover);padding:6px 10px;border-radius:10px;font-size:13px}
+.chips .x{width:22px;height:22px;border-radius:50%;background:var(--hover);font-size:12px}
 
 /* 管理弹窗、提示 */
 .modal{position:absolute;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
@@ -138,7 +148,7 @@ window.addEventListener("message", function(e){
 post("streamlit:componentReady", {apiVersion:1});
 post("streamlit:setFrameHeight", {height:600});
 
-/* ====== 高度保险：只会缩短，不会拉长。键盘弹出或内置浏览器有工具栏时，保证输入框在屏幕内 ====== */
+/* ====== 高度保险：只会缩短，不会拉长 ====== */
 function fit(){
   let h = window.innerHeight;
   try{
@@ -218,13 +228,10 @@ function esc(s){ return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt
 /* 极简 Markdown：代码块、行内代码、公式、粗体、斜体、标题、列表、链接 */
 function md(src){
   const codes = [], ics = [], maths = [];
-  /* 1. 围栏代码块（流式过程中未闭合也能处理） */
   src = src.replace(/```[^\n]*\n?([\s\S]*?)(?:```|$)/g, function(m, c){
     codes.push(c.replace(/\n$/, "")); return "\n\u0001" + (codes.length-1) + "\u0001\n";
   });
-  /* 2. 行内代码 */
   src = src.replace(/`([^`\n]+)`/g, function(m, c){ ics.push(c); return "\u0003" + (ics.length-1) + "\u0003"; });
-  /* 3. 公式：先收起来，避免被 Markdown 规则破坏 */
   const stash = (tex, disp) => { maths.push([tex, disp]); return "\u0002" + (maths.length-1) + "\u0002"; };
   src = src
     .replace(/\$\$([\s\S]+?)\$\$/g, (m, t) => stash(t.trim(), true))
@@ -259,6 +266,8 @@ let S = {}, view = null, model = null, adminOpen = false;
 let pollT = null, lastNotice = null, lastSid = null, force = false;
 let histKey = "", sideKey = "", modalKey = "";
 let pending = null, pendingBase = 0, pendingSid = null, pendingAt = 0;
+let att = null;                                   // 当前待发送的附件
+const MAX_TEXT = 200000, MAX_PDF = 4 * 1024 * 1024;
 
 /* ====== 登录页 ====== */
 function buildLogin(){
@@ -285,9 +294,14 @@ function buildChat(){
   '<main class="main"><header class="top"><button class="icon" id="burger">☰</button><div class="ttl">Equinox</div></header>' +
   '<div class="scroll" id="scroll"><div class="inner"><div class="empty" id="empty"></div><div id="msgs"></div><div id="live"></div></div></div>' +
   '<div class="dock"><div class="dock-in"><div class="box">' +
+  '<div class="chips" id="chips"></div>' +
   '<textarea id="ta" rows="1" placeholder="想聊点什么？"></textarea>' +
-  '<div class="brow"><div class="mwrap"><button class="mbtn" id="mbtn"></button><div class="menu" id="menu" hidden></div></div>' +
+  '<div class="brow"><div class="left">' +
+  '<div class="mwrap"><button class="plus" id="plus">＋</button><div class="menu" id="pmenu" hidden style="min-width:170px"></div></div>' +
+  '<div class="mwrap"><button class="mbtn" id="mbtn"></button><div class="menu" id="menu" hidden></div></div></div>' +
   '<button class="send off" id="send">↑</button></div></div>' +
+  '<input type="file" id="fcam" accept="image/*" capture="environment" hidden>' +
+  '<input type="file" id="fpick" accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.html,.css,.log" hidden>' +
   '<div class="foot">AI 可能会出错，重要信息请再核实。</div></div></div>' +
   '<div class="modal" id="modal" hidden></div><div class="toast" id="toast" hidden></div></main></div>';
 
@@ -324,8 +338,25 @@ function buildChat(){
   };
 
   /* 模型选择菜单 */
-  $("#mbtn").onclick = e => { e.stopPropagation(); const m = $("#menu"); m.hidden = !m.hidden; if(!m.hidden) renderMenu(); };
-  document.addEventListener("click", () => { const m = $("#menu"); if(m) m.hidden = true; });
+  $("#mbtn").onclick = e => { e.stopPropagation(); $("#pmenu").hidden = true; const m = $("#menu"); m.hidden = !m.hidden; if(!m.hidden) renderMenu(); };
+
+  /* ＋ 菜单：拍照 / 图片或文件 */
+  $("#plus").onclick = e => {
+    e.stopPropagation(); $("#menu").hidden = true;
+    const m = $("#pmenu");
+    m.innerHTML = '<button class="mi" data-a="cam">📷 拍照</button><button class="mi" data-a="pick">🖼 图片 / 文件</button>';
+    m.hidden = !m.hidden;
+  };
+  $("#pmenu").onclick = e => {
+    const b = e.target.closest(".mi"); if(!b) return;
+    $("#pmenu").hidden = true;
+    $(b.dataset.a === "cam" ? "#fcam" : "#fpick").click();
+  };
+  $("#fcam").onchange = $("#fpick").onchange = e => { handleFile(e.target.files[0]); e.target.value = ""; };
+  document.addEventListener("click", () => {
+    const m = $("#menu"), p = $("#pmenu");
+    if(m) m.hidden = true; if(p) p.hidden = true;
+  });
 
   /* 输入框 */
   ta.oninput = autosize;
@@ -339,15 +370,78 @@ function buildChat(){
 
 function autosize(){
   const ta = $("#ta"); ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 180) + "px";
-  $("#send").classList.toggle("off", !S.generating && !ta.value.trim());
+  $("#send").classList.toggle("off", !S.generating && !ta.value.trim() && !att);
+}
+
+/* ====== 附件：拍照 / 选图 / 选文件 ====== */
+function currentVision(){
+  const m = (S.models || []).find(x => x.name === model);
+  return !!(m && m.vision);
+}
+function readAs(f, how){
+  return new Promise((ok, no) => {
+    const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no;
+    if(how === "text") r.readAsText(f); else r.readAsDataURL(f);
+  });
+}
+/* 图片压缩：长边最多 1280px，JPEG 质量 0.8 */
+function compressImage(file){
+  return new Promise((ok, no) => {
+    const url = URL.createObjectURL(file), im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, 1280 / Math.max(im.width, im.height));
+      const cv = document.createElement("canvas");
+      cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
+      const cx = cv.getContext("2d");
+      cx.fillStyle = "#fff"; cx.fillRect(0, 0, cv.width, cv.height);
+      cx.drawImage(im, 0, 0, cv.width, cv.height);
+      URL.revokeObjectURL(url);
+      ok(cv.toDataURL("image/jpeg", 0.8));
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); no(); };
+    im.src = url;
+  });
+}
+function renderChips(){
+  const c = $("#chips"); if(!c) return;
+  if(!att){ c.className = "chips"; c.innerHTML = ""; }
+  else {
+    c.className = "chips on";
+    c.innerHTML = (att.kind === "image" ? '<img src="' + att.data + '">' : '<span class="file">📎 ' + esc(att.name) + '</span>') +
+      '<button class="x" id="chipx">✕</button>';
+    $("#chipx").onclick = () => { att = null; renderChips(); };
+  }
+  autosize();
+}
+async function handleFile(f){
+  if(!f) return;
+  const n = f.name || "文件", low = n.toLowerCase();
+  try{
+    if((f.type || "").startsWith("image/")){
+      if(!currentVision()){ toast("当前模型不支持看图，请先切换到带「识图」标记的模型"); return; }
+      att = {kind: "image", name: n, data: await compressImage(f)};
+    } else if(f.type === "application/pdf" || low.endsWith(".pdf")){
+      if(f.size > MAX_PDF){ toast("PDF 太大了，请控制在 4MB 以内"); return; }
+      att = {kind: "pdf", name: n, data: await readAs(f, "dataURL")};
+    } else {
+      if(f.size > MAX_TEXT){ toast("文本文件太大了"); return; }
+      att = {kind: "text", name: n, data: await readAs(f, "text")};
+    }
+  }catch(e){ toast("文件读取失败，请重试"); return; }
+  renderChips();
 }
 
 function doSend(){
   if(S.generating){ emit("stop"); return; }
   const ta = $("#ta"), t = ta.value.trim();
-  if(!t || !model) return;
-  pending = t; pendingBase = (S.messages || []).length; pendingSid = S.sid; pendingAt = Date.now();
-  emit("send", {text: t, model: model});
+  if((!t && !att) || !model) return;
+  if(att && att.kind === "image" && !currentVision()){
+    toast("当前模型不支持看图，请切换到带「识图」标记的模型，或移除图片"); return;
+  }
+  pending = (t ? t + "\n\n" : "") + (att ? (att.kind === "image" ? "[📷 图片]" : "[📎 " + att.name + "]") : "");
+  pendingBase = (S.messages || []).length; pendingSid = S.sid; pendingAt = Date.now();
+  emit("send", {text: t, model: model, att: att});
+  att = null; renderChips();
   ta.value = ""; autosize(); force = true;
   renderChat();
 }
@@ -357,7 +451,7 @@ function renderMenu(){
   m.innerHTML = (S.models || []).map(x =>
     '<button class="mi' + (x.name === model ? " on" : "") + '" data-n="' + esc(x.name) + '">' +
     '<span class="n">' + esc(x.name) + ' <small>' + esc(x.desc) + '</small></span>' +
-    (x.limited ? '<span class="badge">限额</span>' : '') + '</button>').join("");
+    (x.vision ? '<span class="badge">识图</span> ' : '') + (x.limited ? '<span class="badge">限额</span>' : '') + '</button>').join("");
   m.onclick = e => {
     const b = e.target.closest(".mi"); if(!b) return;
     model = b.dataset.n; m.hidden = true; renderChat();
@@ -441,7 +535,7 @@ function renderChat(){
   /* 发送按钮 */
   const sb = $("#send");
   sb.textContent = S.generating ? "■" : "↑";
-  sb.classList.toggle("off", !S.generating && !$("#ta").value.trim());
+  sb.classList.toggle("off", !S.generating && !$("#ta").value.trim() && !att);
 
   if(near || force){ sc.scrollTop = sc.scrollHeight; force = false; }
   renderModal();
@@ -483,7 +577,7 @@ function onRender(args){
     clearTimeout(pollT);
     return;
   }
-  if(view !== "chat"){ buildChat(); view = "chat"; model = null; histKey = ""; sideKey = ""; lastSid = null; }
+  if(view !== "chat"){ buildChat(); view = "chat"; model = null; histKey = ""; sideKey = ""; lastSid = null; att = null; }
   renderChat();
   schedulePoll();
 }
