@@ -61,6 +61,12 @@ if SB_URL.endswith("/rest/v1"):                   # 兼容带 /rest/v1 的写法
     SB_URL = SB_URL[: -len("/rest/v1")]
 SB_KEY = str(_sb.get("key", "")).strip()
 
+# 联网搜索（Tavily）：没配 api_key 时整个功能关闭，界面上的开关也会灰掉
+_tv = secret("tavily", {}) or {}
+TAVILY_KEY = str(_tv.get("api_key", "")).strip()
+TAVILY_MAX = int(_tv.get("max_results", 5))       # 每次搜索最多取几条
+TAVILY_URL = "https://api.tavily.com/search"
+
 
 def to_chat_url(base):
     """填到 /v1 为止即可，自动补 /chat/completions。"""
@@ -98,8 +104,7 @@ TZ = timezone(timedelta(hours=8))   # 额度按北京时间每天 0 点重置
 IMG_TOKENS = 1000           # 每张图片折算的 token（用于额度）
 MAX_FILE_CHARS = 15000      # 文件文字最多取多少字
 MAX_ATT_BYTES = 6_000_000   # 附件大小上限（base64 字符数）
-
-
+MAX_SEARCH_CHARS = 6000     # 搜索结果最多放进上下文的字数
 def est_tokens(s):
     """粗略估算 token：汉字约 1 字 1 token，其他约 4 字符 1 token。"""
     cjk = sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
@@ -165,9 +170,13 @@ def db_sessions(user):
 def db_load(user, sid):
     rows = sb("GET", "chats", {
         "username": f"eq.{user}", "session_id": f"eq.{sid}",
-        "select": "role,content,model", "order": "created_at.asc,id.asc", "limit": "500",
+        "select": "role,content,model,sources",
+        "order": "created_at.asc,id.asc", "limit": "500",
     })
-    return [{"role": r["role"], "content": r["content"], "model": r.get("model") or ""} for r in rows]
+    return [{
+        "role": r["role"], "content": r["content"], "model": r.get("model") or "",
+        "sources": r.get("sources") or [],
+    } for r in rows]
 
 
 def db_delete(user, sid):
@@ -175,7 +184,7 @@ def db_delete(user, sid):
 
 
 def db_used(user):
-    """今天已用的「限额模型」token 数。"""
+    """今天已用的「限额模型」token 数（搜索也计入）。"""
     rows = sb("GET", "chats", {
         "username": f"eq.{user}", "created_at": f"gte.{today_start()}",
         "select": "model,tokens", "limit": "5000",
@@ -234,6 +243,66 @@ def notify_feishu(role, text, model, user, sid):
     threading.Thread(target=_post_feishu, args=(feishu_payload(body),), daemon=True).start()
 
 
+# ====== 联网搜索（Tavily） ======
+def search_ok():
+    return bool(TAVILY_KEY)
+
+
+def tavily_search(query):
+    """
+    调用 Tavily 搜索，返回 (results, error)。
+    results: [{"title": ..., "url": ..., "content": ...}, ...]
+    失败时不抛异常，只返回 error 文字，聊天照常进行（降级为普通回答）。
+    """
+    if not search_ok():
+        return [], "未配置联网搜索（tavily.api_key）。"
+    q = (query or "").strip()[:400]
+    if not q:
+        return [], "搜索内容为空。"
+    try:
+        r = requests.post(
+            TAVILY_URL,
+            headers={"Content-Type": "application/json"},
+            json={
+                "api_key": TAVILY_KEY,
+                "query": q,
+                "search_depth": "basic",
+                "max_results": TAVILY_MAX,
+                "include_answer": False,
+            },
+            timeout=15,
+        )
+    except Exception:
+        return [], "联网搜索请求超时或网络异常。"
+    if r.status_code != 200:
+        return [], f"联网搜索失败（{r.status_code}）。"
+    try:
+        data = r.json()
+    except ValueError:
+        return [], "联网搜索返回格式异常。"
+    results = []
+    for it in data.get("results") or []:
+        url = str(it.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        results.append({
+            "title": str(it.get("title") or url)[:120],
+            "url": url,
+            "content": str(it.get("content") or "")[:1200],
+        })
+    return results, ("" if results else "没有搜到相关结果。")
+
+
+def build_search_context(results):
+    """把搜索结果整理成一段参考资料文字，供模型引用。总长度有上限。"""
+    parts, total = [], 0
+    for i, r in enumerate(results, 1):
+        block = f"[{i}] {r['title']}\n链接：{r['url']}\n摘要：{r['content']}"
+        if total + len(block) > MAX_SEARCH_CHARS:
+            break
+        parts.append(block)
+        total += len(block)
+    return "\n\n".join(parts)
 # ====== 调用模型（后台线程，流式） ======
 class ApiError(Exception):
     def __init__(self, status, detail=""):
@@ -311,17 +380,20 @@ def run_job(job, url, key, body_base, meta):
         text = job["text"]
         if text:
             tk = int((usage or {}).get("completion_tokens") or est_tokens(text))
+            # 搜索消耗的 token 也计入额度（按参考资料长度估算）
+
+            tk += int(meta.get("search_tokens") or 0)
             if sb_ok():
                 try:
                     sb("POST", "chats", body=[{
                         "username": meta["user"], "session_id": meta["sid"], "role": "assistant",
                         "content": text, "model": meta["model"], "tokens": tk,
+                        "sources": meta.get("sources") or [],
                     }])
                 except Exception:
                     job["save_failed"] = True
             notify_feishu("assistant", text, meta["model"], meta["user"], meta["sid"])
         job["done"] = True
-
 
 # ====== 会话状态 ======
 def notify(text, restore=None):
@@ -357,7 +429,10 @@ def sync_job():
     if not job["done"]:
         return job
     if job["text"]:
-        ss.messages.append({"role": "assistant", "content": job["text"], "model": job["model"]})
+        ss.messages.append({
+            "role": "assistant", "content": job["text"], "model": job["model"],
+            "sources": job.get("sources") or [],
+        })
     if job["error"]:
         notify(job["error"])
     elif job.get("save_failed"):
@@ -447,7 +522,7 @@ def do_login(u, p):
     return True
 
 
-def on_send(text, model_name, att=None):
+def on_send(text, model_name, att=None, web=False):
     ss = st.session_state
     user = ss.username
     text = (text or "").strip()
@@ -461,8 +536,7 @@ def on_send(text, model_name, att=None):
     if not (prov and prov["url"] and prov["key"]):
         notify(f"{model_name} 的接口还没配置（providers.{spec['provider']}）。", text)
         return True
-
-    # 处理附件
+ # 处理附件
     info = None
     if att:
         try:
@@ -490,6 +564,17 @@ def on_send(text, model_name, att=None):
     if not q and info:
         q = "请描述这张图片。" if info["image"] else "请阅读并概括这份文件。"
 
+    # 联网搜索：开关打开且已配置时，先搜索，结果作为参考资料并入本次提问
+    sources, search_ctx, search_tokens = [], "", 0
+    if web and search_ok():
+        results, err = tavily_search(q)
+        if results:
+            sources = [{"title": r["title"], "url": r["url"]} for r in results]
+            search_ctx = build_search_context(results)
+            search_tokens = est_tokens(search_ctx)
+        elif err:
+            notify(f"{err}（本次按普通模式回答）")
+
     # 显示和存档用的文字：正文 + 附件标记（图片本身不存档）
     shown = text
     if info:
@@ -515,9 +600,16 @@ def on_send(text, model_name, att=None):
 
     # 组装上下文：内容规则 + 人设（可空）+ 最近 N 条
     ctx = [{"role": m["role"], "content": m.get("ctx") or m["content"]} for m in ss.messages][-MAX_CONTEXT:]
+    # 搜索结果附在最后一条（本次提问）后面
+    if search_ctx:
+        ctx[-1] = dict(ctx[-1])
+        ctx[-1]["content"] = (
+            f"{ctx[-1]['content']}\n\n以下是联网搜索到的参考资料，请据此回答，"
+            f"并在相关句子后用 [序号] 标注来源：\n{search_ctx}"
+        )
     if info and info["image"]:                # 最后一条（本次提问）换成「文字 + 图片」格式
         ctx[-1] = {"role": "user", "content": [
-            {"type": "text", "text": q},
+            {"type": "text", "text": ctx[-1]["content"]},
             {"type": "image_url", "image_url": {"url": info["image"]}},
         ]}
     # Claude 渠道不带 system 消息（之前会报 400）
@@ -527,12 +619,16 @@ def on_send(text, model_name, att=None):
     if spec["temp"] is not None:
         body["temperature"] = spec["temp"]
 
-    job = {"text": "", "done": False, "error": None, "stop": False, "model": model_name}
+    job = {"text": "", "done": False, "error": None, "stop": False, "model": model_name,
+           "sources": sources}
     jid = uuid.uuid4().hex
     get_jobs()[jid] = job
     threading.Thread(
         target=run_job,
-        args=(job, prov["url"], prov["key"], body, {"user": user, "sid": ss.sid, "model": model_name}),
+        args=(job, prov["url"], prov["key"], body, {
+            "user": user, "sid": ss.sid, "model": model_name,
+            "sources": sources, "search_tokens": search_tokens,
+        }),
         daemon=True,
     ).start()
     ss.job_id = jid
@@ -551,7 +647,7 @@ def handle(ev):
         return False
 
     if t == "send":
-        return on_send(ev.get("text"), ev.get("model"), ev.get("att"))
+        return on_send(ev.get("text"), ev.get("model"), ev.get("att"), bool(ev.get("web")))
     if t == "stop":
         job = get_jobs().get(ss.get("job_id"))
         if job:
@@ -635,12 +731,13 @@ def build_state():
         "used": ss.get("used", 0),
         "sessions": ss.get("sessions", []),
         "sid": ss.get("sid"),
+        "search": search_ok(),                 # 前端据此决定「联网」开关是否可用
         # 不把文件的长文字传回前端
         "messages": [{k: v for k, v in m.items() if k != "ctx"} for m in ss.get("messages", [])],
         "generating": bool(job),
         "stream": job["text"] if job else "",
         "notice": ss.get("notice"),
-        "admin": ss.get("admin"),
+          "admin": ss.get("admin"),
     }
 
 
