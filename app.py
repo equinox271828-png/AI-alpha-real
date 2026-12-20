@@ -49,7 +49,7 @@ USERS_L = {k.lower(): k for k in USERS}          # 登录时不区分大小写
 ADMIN_USERS = set(secret("ADMIN_USERS", []) or [])
 UNLIMITED_USERS = set(secret("UNLIMITED_USERS", []) or []) | ADMIN_USERS
 DAILY_TOKEN_LIMIT = int(secret("DAILY_TOKEN_LIMIT", 8192))
-MAX_CONTEXT = int(secret("MAX_CONTEXT", 20))
+MAX_CONTEXT = int(secret("MAX_CONTEXT", 100000))   # 默认几乎不限制；模型自身上下文超长时接口会报错
 SYSTEM_PROMPT = str(secret("SYSTEM_PROMPT", "") or "")   # 人设空位
 
 FEISHU_WEBHOOK = secret("FEISHU_WEBHOOK")
