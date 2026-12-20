@@ -82,6 +82,13 @@ input,textarea{font:inherit;color:inherit}
 .dots i{display:inline-block;width:6px;height:6px;margin-right:4px;border-radius:50%;background:var(--muted);animation:dp 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
 @keyframes dp{0%,80%,100%{opacity:.25}40%{opacity:1}}
+/* 来源列表（联网搜索） */
+.srcs{margin:0 0 10px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--card);font-size:13px}
+.srcs .sh{color:var(--muted);margin-bottom:4px}
+.srcs ol{margin:0;padding-left:1.4em}
+.srcs li{margin:2px 0;word-break:break-word}
+.srcs a{color:var(--accent);text-decoration:none}
+.srcs a:hover{text-decoration:underline}
 
 /* 输入区 */
 .dock{flex:none;padding:0 16px calc(10px + env(safe-area-inset-bottom))}
@@ -96,6 +103,10 @@ input,textarea{font:inherit;color:inherit}
 .mbtn:hover{background:var(--hover)}
 .plus{width:32px;height:32px;border-radius:50%;font-size:22px;line-height:1;color:var(--muted)}
 .plus:hover{background:var(--hover)}
+.web{padding:6px 10px;border-radius:10px;font-size:13px;color:var(--muted);border:1px solid transparent}
+.web:hover{background:var(--hover)}
+.web.on{color:var(--accent);border-color:var(--accent);background:transparent}
+.web:disabled{opacity:.4;cursor:default}
 .menu{position:absolute;bottom:calc(100% + 6px);left:0;min-width:230px;background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:6px;z-index:20}
 .mi{display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:9px 10px;border-radius:9px}
 .mi:hover,.mi.on{background:var(--hover)}
@@ -120,7 +131,6 @@ input,textarea{font:inherit;color:inherit}
 .panel th,.panel td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line)}
 .pf{display:flex;gap:8px;margin-top:12px}
 .toast{position:absolute;left:50%;bottom:110px;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:9px 16px;border-radius:12px;font-size:14px;z-index:60;max-width:90%;white-space:pre-wrap;word-break:break-word}
-.scrim{display:none}
 
 /* 手机：侧栏变抽屉 */
 @media(max-width:760px){
@@ -180,33 +190,76 @@ function cycleTheme(){
 }
 applyTheme();
 
-/* ====== 公式渲染（KaTeX）：国内镜像优先，5 秒没加载上自动换下一个 ====== */
-let katexOK = false;
+/* ====== 联网开关：状态存在 localStorage；服务器没配 Tavily 时整个按钮灰掉 ====== */
+let webPref = false;
+try{ webPref = localStorage.getItem("eq_web") === "1"; }catch(e){}
+function setWebPref(v){
+  webPref = !!v;
+  try{ localStorage.setItem("eq_web", webPref ? "1" : "0"); }catch(e){}
+}
+
+/* ====== 公式渲染（KaTeX）：本地优先，CDN 兜底，失败可手动重试 ====== */
+let katexOK = false, katexLoading = false;
 const mathCache = new Map();
-function loadKatex(){
-  const bases = [
+
+/* 基准地址：用当前页面地址解析，避免 iframe / 手机浏览器里相对路径指错位置 */
+function baseUrl(){
+  try{ return new URL(".", window.location.href).href; }catch(e){ return ""; }
+}
+function katexSources(){
+  const root = baseUrl();
+  return [
+    root + "katex/",                                              // 本地随应用发布（chat_ui/katex）
     "https://cdn.bootcdn.net/ajax/libs/KaTeX/0.16.9/",
     "https://cdn.staticfile.net/KaTeX/0.16.9/",
     "https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/",
     "https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/"
   ];
-  let i = 0;
-  const tryNext = () => {
-    if(katexOK || i >= bases.length) return;
-    const b = bases[i++];
-    const l = document.createElement("link"); l.rel = "stylesheet"; l.href = b + "katex.min.css";
-    const s = document.createElement("script"); s.src = b + "katex.min.js";
-    let done = false;
-    const fail = () => { if(done) return; done = true; s.remove(); l.remove(); tryNext(); };
-    const t = setTimeout(fail, 5000);
-    s.onload = () => {
-      done = true; clearTimeout(t); katexOK = true; mathCache.clear(); histKey = "";
-      if(view === "chat") renderChat();
+}
+/* 加载单个源：CSS 和 JS 都成功才算数，超时 6 秒 */
+function tryKatexSource(base){
+  return new Promise(function(resolve){
+    let finished = false, cssOK = false, jsOK = false;
+    const l = document.createElement("link"); l.rel = "stylesheet"; l.href = base + "katex.min.css";
+    const s = document.createElement("script"); s.src = base + "katex.min.js";
+    const done = function(ok){
+      if(finished) return; finished = true; clearTimeout(t);
+      if(!ok){ l.remove(); s.remove(); }
+      resolve(ok);
     };
-    s.onerror = () => { clearTimeout(t); fail(); };
+    const t = setTimeout(function(){ done(false); }, 6000);
+    l.onload = function(){ cssOK = true; if(jsOK) done(true); };
+    l.onerror = function(){ done(false); };
+    s.onload = function(){ jsOK = true; if(cssOK) done(true); };
+    s.onerror = function(){ done(false); };
     document.head.appendChild(l); document.head.appendChild(s);
-  };
-  tryNext();
+  });
+}
+async function loadKatex(){
+  if(katexOK || katexLoading) return;
+  katexLoading = true;
+  for(const b of katexSources()){
+    if(await tryKatexSource(b)){
+      katexOK = true; katexLoading = false;
+      mathCache.clear(); histKey = "";
+      if(view === "chat") renderChat();
+      return;
+    }
+  }
+  katexLoading = false;
+  showMathRetry();
+}
+/* 所有源都失败：在界面上给一个「重新加载公式」按钮 */
+function showMathRetry(){
+  if(view !== "chat") return;
+  if(!katexOK) toast("公式组件加载失败，点「重新加载公式」可重试");
+  const el = document.getElementById("mathretry");
+  if(el) el.hidden = false;
+}
+function retryKatex(){
+  const el = document.getElementById("mathretry");
+  if(el) el.hidden = true;
+  loadKatex();
 }
 function renderMath(tex, disp){
   if(!katexOK || typeof katex === "undefined")
@@ -260,7 +313,7 @@ function md(src){
     .replace(/\u0002(\d+)\u0002/g, (m, i) => renderMath(maths[i][0], maths[i][1]))
     .replace(/\u0003(\d+)\u0003/g, (m, i) => "<code>" + esc(ics[i]) + "</code>");
 }
-
+<script>
 /* ====== 全局状态 ====== */
 let S = {}, view = null, model = null, adminOpen = false;
 let pollT = null, lastNotice = null, lastSid = null, force = false;
@@ -291,14 +344,16 @@ function buildChat(){
   '<div class="hist-title">历史对话</div><div class="hist" id="hist"></div>' +
   '<div class="sfoot"><div class="who" id="who"></div><div class="usage" id="usage"></div>' +
   '<div class="srow"><button class="ghost" id="adminbtn" hidden>管理</button><button class="ghost" id="themebtn"></button><button class="ghost" id="logout">退出登录</button></div></div></aside>' +
-  '<main class="main"><header class="top"><button class="icon" id="burger">☰</button><div class="ttl">Equinox</div></header>' +
+  '<main class="main"><header class="top"><button class="icon" id="burger">☰</button><div class="ttl">Equinox</div>' +
+  '<button class="ghost" id="mathretry" hidden style="margin-left:auto;flex:none;padding:6px 10px">重新加载公式</button></header>' +
   '<div class="scroll" id="scroll"><div class="inner"><div class="empty" id="empty"></div><div id="msgs"></div><div id="live"></div></div></div>' +
   '<div class="dock"><div class="dock-in"><div class="box">' +
   '<div class="chips" id="chips"></div>' +
   '<textarea id="ta" rows="1" placeholder="想聊点什么？"></textarea>' +
   '<div class="brow"><div class="left">' +
   '<div class="mwrap"><button class="plus" id="plus">＋</button><div class="menu" id="pmenu" hidden style="min-width:170px"></div></div>' +
-  '<div class="mwrap"><button class="mbtn" id="mbtn"></button><div class="menu" id="menu" hidden></div></div></div>' +
+  '<div class="mwrap"><button class="mbtn" id="mbtn"></button><div class="menu" id="menu" hidden></div></div>' +
+  '<button class="web" id="webbtn" title="联网搜索">🌐 联网</button></div>' +
   '<button class="send off" id="send">↑</button></div></div>' +
   '<input type="file" id="fcam" accept="image/*" capture="environment" hidden>' +
   '<input type="file" id="fpick" accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.html,.css,.log" hidden>' +
@@ -317,6 +372,14 @@ function buildChat(){
   $("#newbtn").onclick = () => { emit("new"); force = true; closeSide(); };
   $("#logout").onclick = () => { view = null; emit("logout"); };
   $("#adminbtn").onclick = () => { adminOpen = true; modalKey = ""; renderModal(); emit("admin_open"); };
+  $("#mathretry").onclick = retryKatex;
+
+  /* 联网开关：只有服务器配置了 Tavily 才能点 */
+  $("#webbtn").onclick = () => {
+    if($("#webbtn").disabled) return;
+    setWebPref(!webPref);
+    renderWebBtn();
+  };
 
   /* 历史列表：点击打开；删除需要点两次确认 */
   $("#hist").onclick = e => {
@@ -357,8 +420,7 @@ function buildChat(){
     const m = $("#menu"), p = $("#pmenu");
     if(m) m.hidden = true; if(p) p.hidden = true;
   });
-
-  /* 输入框 */
+ /* 输入框 */
   ta.oninput = autosize;
   ta.onkeydown = e => {
     if(e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && window.innerWidth > 760){
@@ -366,6 +428,16 @@ function buildChat(){
     }
   };
   $("#send").onclick = doSend;
+  renderWebBtn();
+}
+
+/* 联网按钮的外观：没配 Tavily 时灰掉并提示 */
+function renderWebBtn(){
+  const b = $("#webbtn"); if(!b) return;
+  const can = !!S.search;
+  b.disabled = !can;
+  b.classList.toggle("on", can && webPref);
+  b.title = can ? (webPref ? "联网搜索：已开启" : "联网搜索：已关闭") : "服务器未配置联网搜索";
 }
 
 function autosize(){
@@ -431,6 +503,7 @@ async function handleFile(f){
   renderChips();
 }
 
+/* ====== 发送：联网开关随消息一起发给后端 ====== */
 function doSend(){
   if(S.generating){ emit("stop"); return; }
   const ta = $("#ta"), t = ta.value.trim();
@@ -440,7 +513,7 @@ function doSend(){
   }
   pending = (t ? t + "\n\n" : "") + (att ? (att.kind === "image" ? "[📷 图片]" : "[📎 " + att.name + "]") : "");
   pendingBase = (S.messages || []).length; pendingSid = S.sid; pendingAt = Date.now();
-  emit("send", {text: t, model: model, att: att});
+  emit("send", {text: t, model: model, att: att, web: !!(S.search && webPref)});
   att = null; renderChips();
   ta.value = ""; autosize(); force = true;
   renderChat();
@@ -470,11 +543,20 @@ function toast(msg){
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 6000);
 }
-
+</script>
+<script>
 /* ====== 渲染 ====== */
+/* 来源列表：标题 + 链接，放在回复正文上方；没有来源就不显示 */
+function sourcesHtml(list){
+  if(!list || !list.length) return "";
+  return '<div class="srcs"><div class="sh">🌐 参考来源</div><ol>' +
+    list.map(s => '<li><a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.title || s.url) + '</a></li>').join("") +
+    '</ol></div>';
+}
 function msgHtml(m, i){
   if(m.role === "user") return '<div class="row u"><div class="bub">' + esc(m.content) + '</div></div>';
-  return '<div class="row a"><div class="atext">' + md(m.content) + '</div><div class="acts"><span>' +
+  return '<div class="row a">' + sourcesHtml(m.sources) +
+         '<div class="atext">' + md(m.content) + '</div><div class="acts"><span>' +
          esc(m.model || "") + '</span><button class="cp" data-i="' + i + '">复制</button></div></div>';
 }
 
@@ -482,6 +564,7 @@ function renderChat(){
   const msgs = S.messages || [];
   if(!model || !(S.models || []).some(m => m.name === model)) model = (S.models && S.models[0]) ? S.models[0].name : null;
   $("#mbtn").innerHTML = esc(model || "未配置模型") + " ⌄";
+  renderWebBtn();
 
   /* 侧栏 */
   $("#who").textContent = S.user || "";
@@ -511,9 +594,9 @@ function renderChat(){
   const near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
   if(S.sid !== lastSid){ lastSid = S.sid; force = true; }
 
-  /* 已完成的消息：仅在变化时重绘 */
+  /* 已完成的消息：仅在变化时重绘（公式就绪状态变化时也要重绘） */
   const last = msgs[msgs.length - 1];
-  const hk = [S.sid, msgs.length, last ? last.content.length : 0].join("|");
+  const hk = [S.sid, msgs.length, last ? last.content.length : 0, katexOK ? 1 : 0].join("|");
   if(hk !== histKey){ histKey = hk; $("#msgs").innerHTML = msgs.map(msgHtml).join(""); }
 
   /* 正在生成的内容：每次都更新 */
