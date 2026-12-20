@@ -313,6 +313,7 @@ function md(src){
     .replace(/\u0002(\d+)\u0002/g, (m, i) => renderMath(maths[i][0], maths[i][1]))
     .replace(/\u0003(\d+)\u0003/g, (m, i) => "<code>" + esc(ics[i]) + "</code>");
 }
+</script>
 <script>
 /* ====== 全局状态 ====== */
 let S = {}, view = null, model = null, adminOpen = false;
