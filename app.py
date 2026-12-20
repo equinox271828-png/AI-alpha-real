@@ -47,7 +47,9 @@ def secret(name, default=None):
 USERS = {str(k): str(v) for k, v in (secret("users", {}) or {}).items()}
 USERS_L = {k.lower(): k for k in USERS}          # 登录时不区分大小写
 ADMIN_USERS = set(secret("ADMIN_USERS", []) or [])
-UNLIMITED_USERS = set(secret("UNLIMITED_USERS", []) or []) | ADMIN_USERS
+# 写死的无限额度账号：不依赖 Secrets，admin 永远不受每日额度限制
+HARDCODED_UNLIMITED = {"admin"}
+UNLIMITED_USERS = set(secret("UNLIMITED_USERS", []) or []) | ADMIN_USERS | HARDCODED_UNLIMITED
 DAILY_TOKEN_LIMIT = int(secret("DAILY_TOKEN_LIMIT", 8192))
 MAX_CONTEXT = int(secret("MAX_CONTEXT", 100000))   # 默认几乎不限制；模型自身上下文超长时接口会报错
 SYSTEM_PROMPT = str(secret("SYSTEM_PROMPT", "") or "")   # 人设空位
